@@ -4,9 +4,9 @@
 // The button is behind the small hole in the front:
 //   short press   start mAh, Wh and the time from zero
 //   hold 5 s      zero calibration, with nothing connected to the input
-//   hold 10 s     erase the saved settings
+//   hold 10 s     erase the zero calibration
 //
-// Board:     ESP32C3 Dev Module
+// Board:     ESP32C3 Dev Module, with USB CDC On Boot enabled
 // Libraries: Adafruit SSD1306 (it also installs Adafruit GFX and Adafruit BusIO)
 
 #include <Adafruit_SSD1306.h>
@@ -20,7 +20,7 @@ const int SCL_PIN = 7;
 const int BUTTON_PIN = 9;   // low while pressed
 const int SUPPLY_PIN = 3;   // half of the battery voltage, or of the USB voltage when plugged in
 
-const float SHUNT_OHMS = 0.00494;  // a 5 mOhm part, corrected to match a Fluke 115 at 1.5 A
+float shuntOhms = 0.005;    // a 5 mOhm part. Each board's measured value is saved on its chip.
 const float MAX_AMPS = 10;  // the board's limits, from its README
 const float MAX_VOLTS = 35;
 
@@ -44,8 +44,8 @@ const uint8_t REG_VOLTAGE = 0x05;
 const uint8_t REG_CURRENT = 0x07;
 const uint8_t REG_STATUS = 0x0B;
 
-// Step sizes for the sensor's +-163.84 mV range. That is about 63 uA per step with this shunt.
-const float AMPS_PER_STEP = 312.5e-9 / SHUNT_OHMS;
+// Step sizes for the sensor's +-163.84 mV range. The shunt's step is 62.5 uA with 5 mOhm.
+const float SHUNT_VOLTS_PER_STEP = 312.5e-9;
 const float VOLTS_PER_STEP = 195.3125e-6;
 
 // Measure current for 4120 us, voltage for 1052 us and temperature for 150 us, and average 64 rounds.
@@ -77,7 +77,7 @@ bool startSensor() {
   if (Wire.endTransmission() != 0) return false;
 
   writeRegister(REG_CONFIG, 1 << 5);    // +-163.84 mV range, and correct for the shunt's temperature
-  writeRegister(REG_SHUNT_CAL, lroundf(13107.2e6 * AMPS_PER_STEP * SHUNT_OHMS));
+  writeRegister(REG_SHUNT_CAL, lroundf(13107.2e6 * SHUNT_VOLTS_PER_STEP));
   writeRegister(REG_SHUNT_TEMPCO, 50);  // the shunt's drift, in ppm per degree C
   writeRegister(REG_ADC_CONFIG, ADC_SETTINGS);
   return true;
@@ -91,7 +91,7 @@ bool newReading(Reading &reading) {
   if (!readRegister(REG_CURRENT, 3, current) || !readRegister(REG_VOLTAGE, 3, voltage)) return false;
 
   // Both are 20-bit numbers at the top of 24 bits. The current is signed.
-  reading.amps = ((int32_t)(current << 8) >> 12) * AMPS_PER_STEP;
+  reading.amps = ((int32_t)(current << 8) >> 12) * SHUNT_VOLTS_PER_STEP / shuntOhms;
   reading.volts = (voltage >> 4) * VOLTS_PER_STEP;
   return true;
 }
@@ -287,6 +287,7 @@ void showReadings() {
 void loadCalibration() {
   zero.amps = settings.getFloat("current_offset", 0);
   zero.volts = settings.getFloat("voltage_offset", 0);
+  shuntOhms = settings.getFloat("shunt_ohms", shuntOhms);
 }
 
 void calibrate() {
@@ -315,12 +316,29 @@ void calibrate() {
   resumeReadings();
 }
 
+// Keeps the shunt value, because measuring it again takes a multimeter.
 void eraseSettings() {
-  settings.clear();
+  settings.remove("current_offset");
+  settings.remove("voltage_offset");
   loadCalibration();
   showMessage("", "ERASED", "");
   delay(1500);
   resumeReadings();
+}
+
+// ===== Shunt value =====
+// Each board's shunt is slightly off, so its measured value is saved on the chip. To set it, send it
+// in milliohms over USB, such as 4.94. Sending anything else only replies with the value in use.
+
+void checkSerial() {
+  if (!Serial.available()) return;
+
+  float milliohms = Serial.readStringUntil('\n').toFloat();
+  if (milliohms > 4.5 && milliohms < 5.5) {
+    settings.putFloat("shunt_ohms", milliohms / 1000);
+    loadCalibration();
+  }
+  Serial.println("Shunt: " + String(shuntOhms * 1000, 3) + " mOhm");
 }
 
 // ===== Button =====
@@ -353,7 +371,7 @@ void showHold(unsigned long held) {
   } else if (held < ERASE_MS) {
     showMessage("Let go now to", "CALIBRATE", "Erase in " + String((ERASE_MS - held) / 1000 + 1));
   } else {
-    showMessage("Let go now to", "ERASE", "the saved settings");
+    showMessage("Let go now to", "ERASE", "the zero calibration");
   }
 }
 
@@ -361,6 +379,7 @@ void showHold(unsigned long held) {
 
 void setup() {
   setCpuFrequencyMhz(80);  // plenty without WiFi, and easier on the battery
+  Serial.begin(115200);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
 
   Wire.begin(SDA_PIN, SCL_PIN);
@@ -382,6 +401,7 @@ void loop() {
   Reading reading;
   if (newReading(reading)) addReading(reading);
 
+  checkSerial();
   unsigned long held = checkButton();
 
   static unsigned long drawnAt = 0;
