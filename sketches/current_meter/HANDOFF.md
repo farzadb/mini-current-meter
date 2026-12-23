@@ -150,7 +150,7 @@ Close the Serial Monitor first, since it holds the port. Use the port that `boar
 
 ## Case
 
-- The print file is `current-meter-case-v3.3mf`, sent in the chat. The design is at https://claude.ai/artifact/WSyxqEt1qLJhzGp7NLZurV (private, so only its owner can open it).
+- The print file is `hardware/current-meter-case-v3.3mf`. The design is at https://claude.ai/artifact/WSyxqEt1qLJhzGp7NLZurV (private, so only its owner can open it).
 - Four countersunk M2×4 screws hold the screen. They measure 3.77 mm overall. M2×6 would come through the front.
 - Screw the screen to the front first, then slide the board in. The upper two screws are reached through the open bottom, which takes a thin driver shaft about 60 mm long.
 - The marks under the input are plus, a triangle for ground, and minus. They match J102.
