@@ -1,19 +1,18 @@
-# Mini Current Meter: handoff
+# Mini Current Meter: standalone firmware
 
 Written December 22, 2026, at the end of a Claude chat. Updated later that day after testing on both boards, and on December 24 for WiFi, the web page, the log and the final case. It covers the new firmware, the boards it runs on, the case, and what's left to do.
 
 ## Where things stand
 
-- **Firmware:** a new standalone sketch is in `sketches/current_meter`. This doc describes it as saved on December 24. It was tested on both boards on December 22, before WiFi, the web page and the log were added. Those were tested on Board 2 on December 24. Each board keeps its own shunt value on its chip. See "Accuracy check" and "WiFi, web page and log check" below.
+- **Firmware:** a new standalone sketch is in `sketches/current_meter`. This doc describes it as saved on December 24. It was tested on both boards on December 22, before WiFi, the web page and the log were added. Those were tested on December 24, mostly on Board 2. Each board keeps its own shunt value on its chip. See "Accuracy check" and "WiFi, web page and log check" below.
 - **Boards:** there are two. Neither can charge a battery, because the charger chip (U104) is off both. Replacements are ordered.
 - **Case:** the design is final. The screen, board, button, base and light tube fits were each checked on test prints. What's left is putting the final parts together.
 
 ## Next steps
 
-1. Board 2 has the current sketch. Check Board 1: hold the button for 2 seconds, and if the screen doesn't offer WiFi, upload it.
-2. Check the battery level when running from a battery. The short press works on both boards, and both say `USB` when plugged in.
-3. Put the final case together. See "Case" below.
-4. When the charger chips arrive, finish the boards. See "Boards" below.
+1. Check the battery level when running from a battery. The short press works on both boards, and both say `USB` when plugged in.
+2. Put the final case together. See "Case" below.
+3. When the charger chips arrive, finish the boards. See "Boards" below.
 
 ## Hardware
 
@@ -38,7 +37,7 @@ The module is an ESP32-C3-WROOM-02-N4 (4 MB flash, native USB).
 |---|---|---|
 | State | Runs from USB, 3.3 V is good | Runs from USB |
 | Charger U104 | Killed by a reversed battery, then removed | Removed months ago, probably the same fault |
-| Flash | The new sketch. See "Next steps" to check the version. | The current sketch |
+| Flash | The current sketch | The current sketch |
 | Shunt value saved on the chip | 4.94 mΩ | 4.99 mΩ |
 | Port last seen | COM12 | COM13 |
 | MAC address ends in | A8 | B8 |
@@ -74,7 +73,7 @@ With no load, the voltage matched the Fluke on both boards. On Board 1, both sho
 
 ## WiFi, web page and log check
 
-Done on December 24, 2026, on Board 2, with nothing connected to its input.
+Done on December 24, 2026, with nothing connected to the input. These results are from Board 2.
 
 | Test | Result |
 |---|---|
@@ -94,7 +93,9 @@ WiFi shifts the current reading a little, probably because the radio warms the b
 
 That doesn't matter for most loads. For currents of a few mA, turn WiFi off. The log keeps recording, so the web page can show it afterwards.
 
-Later that night, the list of networks was added, and the live graph was changed to skip fewer seconds. Two problems were fixed as well: the radio could stay on after an upload, and a log could get a wrong date. Board 2 has that version. When it was told to join a network that doesn't exist, it went back to its hotspot and had the list ready in about 3 seconds, without missing a reading.
+Later that night, the list of networks was added, and the live graph was changed to skip fewer seconds. Two problems were fixed as well: the radio could stay on after an upload, and a log could get a wrong date. Both boards have that version. When Board 2 was told to join a network that doesn't exist, it went back to its hotspot and had the list ready in about 3 seconds, without missing a reading.
+
+Board 1 passed a shorter check. Its network was picked from the list on a phone, its log got the right date, and no seconds were missing. WiFi shifts its reading in the same way.
 
 ## How the firmware works
 
@@ -168,13 +169,13 @@ USB serial is only used for the shunt value. The CPU runs at 80 MHz, the least t
 - **Open input:** calibration worked on Board 1. If Board 2 shows `NOT ZERO` with nothing connected, it may be picking up hum. Joining IN+ to GND should settle it.
 - **Battery level:** the 3.55 to 4.05 V scale for 0 to 100 % hasn't been tried with a battery. It comes from the schematic and the stock code, like the 4.35 V level for `USB`, which does work.
 - **10-second erase:** it should clear the zero calibration and keep the shunt value. That hasn't been tried on a board since the shunt value moved to the chip.
-- **WiFi, web page and log:** still to try are picking a network from the list with a phone, readings under load with WiFi on, a log that fills the memory (about 2 days), the router going away and coming back, and Board 1.
+- **WiFi, web page and log:** still to try are readings under load with WiFi on, a log that fills the memory (about 2 days), and the router going away and coming back.
 
 The simulated tests were run before WiFi, the web page and the log were added. They covered steady loads, load steps, small and negative currents, over-range, battery levels, every button action at the time, restarts and a missing sensor. An hour at 123.45 mA and 5.012 V gave 123.5 mAh and 0.619 Wh. A load step showed in about 0.5 s. An 85 µA load read 0.06 to 0.09 mA. The test code isn't in this repo.
 
 ## Build and upload
 
-**Arduino IDE:** choose **ESP32C3 Dev Module**, set **USB CDC On Boot** to **Enabled**, and pick the COM port. Board 2's version was built with ESP32 core 3.3.13, and Board 1's with 3.3.8. Both used Adafruit SSD1306 2.5.18, GFX 1.12.6 and BusIO 1.17.4. An earlier build used core 3.3.13 and GFX 2.0.1.
+**Arduino IDE:** choose **ESP32C3 Dev Module**, set **USB CDC On Boot** to **Enabled**, and pick the COM port. The version on both boards was built with ESP32 core 3.3.13, Adafruit SSD1306 2.5.18, GFX 1.12.6 and BusIO 1.17.4. Earlier builds used core 3.3.8 or GFX 2.0.1.
 
 **Command line (PowerShell, from the repo root):** the IDE includes `arduino-cli`. On this PC the IDE is in `%LOCALAPPDATA%\Programs\Arduino IDE`. It can also be in `C:\Program Files\Arduino IDE`.
 
