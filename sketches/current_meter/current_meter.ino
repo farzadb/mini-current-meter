@@ -1,8 +1,10 @@
 // Standalone firmware for the Mini Current Meter board (ESP32-C3, INA228 sensor, SSD1306 screen).
-// Shows current, voltage, power, mAh, Wh, time and battery level. No WiFi.
+// Shows current, voltage, power, mAh, Wh, time and battery level. It also logs current and voltage to
+// its own flash, and has a web page for the logs that works while WiFi is on.
 //
 // The button is behind the small hole in the front:
-//   short press   start mAh, Wh and the time from zero
+//   short press   start a new log, with mAh, Wh and the time from zero
+//   hold 2 s      turn WiFi on or off
 //   hold 5 s      zero calibration, with nothing connected to the input
 //   hold 10 s     erase the zero calibration
 //
@@ -10,8 +12,16 @@
 // Libraries: Adafruit SSD1306 (it also installs Adafruit GFX and Adafruit BusIO)
 
 #include <Adafruit_SSD1306.h>
+#include <ESPmDNS.h>
 #include <Preferences.h>
+#include <WebServer.h>
+#include <WiFi.h>
 #include <Wire.h>
+#include <esp_partition.h>
+#include <esp_rom_crc.h>
+#include <esp_timer.h>
+
+#include "page.h"
 
 // ===== Board =====
 
@@ -104,6 +114,142 @@ bool waitForReading(Reading &reading) {
   return false;
 }
 
+// ===== Log =====
+// Saves the average of every second to the flash space that Arduino sets aside for files. The space is
+// used in blocks of 4 KB, the smallest part of the flash that can be erased. When they are all used, the
+// oldest block makes room for the new one. At one entry per second, that is after about 2 days.
+
+const int BLOCK_BYTES = 4096;
+const uint32_t NO_DATE = 0xFFFFFFFF;  // unused flash, so that the date can be filled in later
+
+const esp_partition_t *logFlash = nullptr;
+
+// The start of a block
+struct LogBlock {
+  uint32_t order;        // counts up with every block, to find the newest one after a restart
+  uint32_t log;          // the number of the log it belongs to
+  uint32_t logStart;     // when that log started, in seconds since power-on
+  uint32_t firstSecond;  // when its first entry was, in seconds since the log started
+  uint32_t interval;     // seconds between entries
+  uint32_t check;        // checksum of the numbers above. It is wrong in a block that was never used.
+  uint32_t date;         // when the log started, in Unix time, or NO_DATE
+
+  uint32_t checksum() const {
+    return esp_rom_crc32_le(0, (const uint8_t *)this, offsetof(LogBlock, check));
+  }
+
+  // Returns false if the block was never used.
+  bool read(int index) {
+    esp_partition_read(logFlash, index * BLOCK_BYTES, this, sizeof(*this));
+    return check == checksum();
+  }
+};
+
+struct LogEntry {
+  float amps;  // not a number where nothing was saved, because unused flash reads as all ones
+  float volts;
+};
+
+const int BLOCK_ENTRIES = (BLOCK_BYTES - sizeof(LogBlock)) / sizeof(LogEntry);
+
+int blockCount = 0;
+int newestIndex = -1;
+LogBlock newest = {};
+
+uint32_t logNumber = 1;
+uint32_t firstLog = 1;       // the first one since power-on
+uint32_t logStart = 0;       // secondsUp()
+uint32_t logInterval = 1;    // seconds between entries. Start a new log to change it.
+uint32_t powerOnDate = 0;    // in Unix time, or 0 until the web page has told the time
+uint32_t latestDate = 0;     // the best guess at it so far
+int timesTold = 0;
+
+// The entry that is being averaged
+uint32_t entrySecond = 0;    // since the log started
+double entryAmps = 0;
+double entryVolts = 0;
+int entryCount = 0;
+
+// Seconds since power-on. Unlike millis(), it doesn't start over after 50 days.
+uint32_t secondsUp() {
+  return esp_timer_get_time() / 1000000;
+}
+
+// Finds the newest block, to carry on after it.
+void openLog() {
+  logFlash = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, nullptr);
+  if (logFlash) blockCount = logFlash->size / BLOCK_BYTES;
+
+  for (int i = 0; i < blockCount; i++) {
+    LogBlock block;
+    if (block.read(i) && block.order > newest.order) {
+      newest = block;
+      newestIndex = i;
+    }
+  }
+  firstLog = newest.log + 1;
+}
+
+void startBlock(uint32_t firstSecond) {
+  newestIndex = (newestIndex + 1) % blockCount;
+  newest.order++;
+  newest.log = logNumber;
+  newest.logStart = logStart;
+  newest.firstSecond = firstSecond;
+  newest.interval = logInterval;
+  newest.check = newest.checksum();
+  newest.date = powerOnDate ? powerOnDate + logStart : NO_DATE;
+  esp_partition_erase_range(logFlash, newestIndex * BLOCK_BYTES, BLOCK_BYTES);
+  esp_partition_write(logFlash, newestIndex * BLOCK_BYTES, &newest, sizeof(newest));
+}
+
+void saveEntry() {
+  if (blockCount == 0 || entryCount == 0) return;
+
+  LogEntry entry = {(float)(entryAmps / entryCount), (float)(entryVolts / entryCount)};
+  entryAmps = entryVolts = entryCount = 0;
+
+  uint32_t position = (entrySecond - newest.firstSecond) / logInterval;
+  if (newest.log != logNumber || position >= BLOCK_ENTRIES) {
+    startBlock(entrySecond);
+    position = 0;
+  }
+  esp_partition_write(logFlash, newestIndex * BLOCK_BYTES + sizeof(LogBlock) + position * sizeof(LogEntry),
+                      &entry, sizeof(entry));
+}
+
+void addToLog(float a, float v) {
+  uint32_t second = secondsUp() - logStart;
+  second -= second % logInterval;
+  if (second != entrySecond) saveEntry();
+  entrySecond = second;
+  entryAmps += a;
+  entryVolts += v;
+  entryCount++;
+}
+
+void startLog() {
+  saveEntry();
+  logNumber = newest.log + 1;
+  logStart = secondsUp();
+}
+
+// The board has no clock, so the web page tells it the time. A request can arrive late, such as from a phone
+// that was asleep, but never early. So this goes by the latest of 5, and then dates every log since power-on.
+void setDate(uint32_t now) {
+  if (powerOnDate || now < 1700000000) return;
+  latestDate = max(latestDate, now - secondsUp());
+  if (++timesTold < 5) return;
+  powerOnDate = latestDate;
+
+  for (int i = 0; i < blockCount; i++) {
+    LogBlock block;
+    if (!block.read(i) || block.log < firstLog) continue;
+    uint32_t date = powerOnDate + block.logStart;
+    esp_partition_write(logFlash, i * BLOCK_BYTES + offsetof(LogBlock, date), &date, sizeof(date));
+  }
+}
+
 // ===== Measurements =====
 
 // Averages up to 8 readings while they hold steady, and starts again when one jumps.
@@ -126,13 +272,12 @@ Reading zero;  // what the sensor reads with nothing connected
 
 double mAh = 0;
 double Wh = 0;
-unsigned long totalsStart = 0;  // millis()
 unsigned long lastReading = 0;  // millis()
 
 void resetTotals() {
   mAh = 0;
   Wh = 0;
-  totalsStart = millis();
+  startLog();
 }
 
 void addReading(const Reading &reading) {
@@ -147,6 +292,12 @@ void addReading(const Reading &reading) {
 
   amps.add(a, 0.0003 + 0.002 * fabsf(a));
   volts.add(v, 0.005 + 0.001 * fabsf(v));
+  addToLog(a, v);
+}
+
+void measure() {
+  Reading reading;
+  if (newReading(reading)) addReading(reading);
 }
 
 // Leaves out the time that a message was on the screen, and any readings from before the zero changed.
@@ -154,6 +305,85 @@ void resumeReadings() {
   amps.count = 0;
   volts.count = 0;
   lastReading = millis();
+}
+
+// ===== WiFi =====
+// Off until the button turns it on. The meter joins your WiFi once you have picked it on the web page.
+// Before that, or if it can't join, it makes its own hotspot.
+
+const unsigned long JOIN_MS = 15000;
+
+WebServer server(80);
+char meterName[] = "meter-00";  // ends with the last byte of the chip's address, to tell boards apart
+
+bool wifiOn = false;
+bool hotspot = false;
+bool joined = false;
+bool wifiChanged = false;       // a network was picked on the web page
+unsigned long joiningSince = 0;  // millis()
+
+// Random, so that it isn't in this code. The screen shows it.
+String hotspotPassword() {
+  String password = settings.getString("hotspot_pass");
+  if (password == "") {
+    password = String(10000000 + esp_random() % 90000000);
+    settings.putString("hotspot_pass", password);
+  }
+  return password;
+}
+
+void startHotspot() {
+  hotspot = true;
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(meterName, hotspotPassword());
+  WiFi.scanNetworks(true);  // before a phone joins, because a scan can interrupt the hotspot
+}
+
+void startWifi() {
+  wifiOn = true;
+  joined = false;
+  joiningSince = millis();
+
+  WiFi.setHostname(meterName);
+  String name = settings.getString("wifi_name");
+  if (name == "") {
+    startHotspot();
+  } else {
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(name, settings.getString("wifi_password"));
+  }
+  MDNS.begin(meterName);  // makes http://meter-00.local work
+  server.begin();
+}
+
+void stopWifi() {
+  wifiOn = false;
+  hotspot = false;
+  server.stop();
+  MDNS.end();
+  WiFi.mode(WIFI_OFF);
+}
+
+void checkWifi() {
+  if (!wifiOn) return;
+
+  if (WiFi.status() == WL_CONNECTED) joined = true;
+  if (!joined && !hotspot && millis() - joiningSince > JOIN_MS) startHotspot();
+
+  server.handleClient();
+
+  if (wifiChanged) {
+    wifiChanged = false;
+    delay(500);  // lets the page get its answer first
+    stopWifi();
+    startWifi();
+  }
+}
+
+String wifiAddress() {
+  if (hotspot) return WiFi.softAPIP().toString();
+  if (WiFi.status() == WL_CONNECTED) return WiFi.localIP().toString();
+  return "Joining WiFi...";
 }
 
 // ===== Screen =====
@@ -269,15 +499,25 @@ void showReadings() {
   screen.setTextSize(1);
   screen.setCursor(0, 37);
   screen.print(wattUnit.number(watts) + " " + wattUnit.name());
-  printRight(128, 37, 1, timeText((millis() - totalsStart) / 1000));
+  printRight(128, 37, 1, timeText(secondsUp() - logStart));
 
   screen.setCursor(0, 47);
   screen.print(totalText(mAh, 3) + " mAh");
   printRight(128, 47, 1, totalText(Wh, 4) + " Wh");
 
-  drawBattery(0, 56);
+  if (wifiOn) {
+    screen.setCursor(0, 56);
+    screen.print(wifiAddress());
+  } else {
+    drawBattery(0, 56);
+  }
   drawWarning(56);
   screen.display();
+}
+
+// How to join the hotspot, until a phone or PC has done so.
+void showHotspot() {
+  showMessage("Password for " + String(meterName), hotspotPassword(), "Open " + wifiAddress());
 }
 
 // ===== Zero calibration =====
@@ -329,16 +569,161 @@ void eraseSettings() {
 // ===== Shunt value =====
 // Each board's shunt is slightly off, so its measured value is saved on the chip. To set it, send it
 // in milliohms over USB, such as 4.94. Sending anything else only replies with the value in use.
+// The web page can set it too.
+
+// Returns false if the value can't be right.
+bool saveShunt(float milliohms) {
+  if (!(milliohms > 4.5 && milliohms < 5.5)) return false;
+  settings.putFloat("shunt_ohms", milliohms / 1000);
+  loadCalibration();
+  return true;
+}
 
 void checkSerial() {
   if (!Serial.available()) return;
 
-  float milliohms = Serial.readStringUntil('\n').toFloat();
-  if (milliohms > 4.5 && milliohms < 5.5) {
-    settings.putFloat("shunt_ohms", milliohms / 1000);
-    loadCalibration();
-  }
+  saveShunt(Serial.readStringUntil('\n').toFloat());
   Serial.println("Shunt: " + String(shuntOhms * 1000, 3) + " mOhm");
+}
+
+// ===== Web page =====
+// The page is in page.h. It asks for /now every second, and for /logs, /log and /networks when it needs them.
+
+struct FullBlock {
+  LogBlock start;
+  LogEntry entries[BLOCK_ENTRIES];
+};
+FullBlock fullBlock;
+
+String jsonText(String text) {
+  text.replace("\\", "\\\\");
+  text.replace("\"", "\\\"");
+  for (char &c : text) {
+    if ((uint8_t)c < ' ') c = '?';  // JSON can't have control characters, but the name of a network can
+  }
+  return "\"" + text + "\"";
+}
+
+// Sends the readings and settings.
+void sendNow() {
+  if (server.hasArg("time")) setDate(strtoul(server.arg("time").c_str(), nullptr, 10));
+
+  String text = "{\"name\":" + jsonText(meterName);
+  text += ",\"amps\":" + String(amps.value, 6);
+  text += ",\"volts\":" + String(volts.value, 4);
+  text += ",\"mAh\":" + String(mAh, 4);
+  text += ",\"Wh\":" + String(Wh, 5);
+  text += ",\"seconds\":" + String(secondsUp() - logStart);
+  text += ",\"dated\":" + String(powerOnDate ? "true" : "false");
+  text += ",\"supply\":" + String(supply.value, 2);
+  text += ",\"log\":" + String(logNumber);
+  text += ",\"interval\":" + String(logInterval);
+  text += ",\"shunt\":" + String(shuntOhms * 1000, 3);
+  text += ",\"wifi\":" + jsonText(settings.getString("wifi_name")) + "}";
+  server.send(200, "application/json", text);
+}
+
+// Sends the log number, date, first second and last second of every block, oldest first.
+void sendLogList() {
+  String text = "[";
+  for (int i = 1; i <= blockCount; i++) {
+    int index = (newestIndex + i) % blockCount;
+    if (!fullBlock.start.read(index)) continue;
+
+    esp_partition_read(logFlash, index * BLOCK_BYTES, &fullBlock, sizeof(fullBlock));
+    int used = BLOCK_ENTRIES;
+    while (used > 0 && isnan(fullBlock.entries[used - 1].amps)) used--;
+
+    const LogBlock &block = fullBlock.start;
+    if (text.length() > 1) text += ",";
+    text += "[" + String(block.log) + "," + String(block.date == NO_DATE ? 0 : block.date) + ","
+            + String(block.firstSecond) + "," + String(block.firstSecond + used * block.interval) + "]";
+  }
+  server.send(200, "application/json", text + "]");
+}
+
+// Sends the blocks of one log, just as they are in the flash. The page turns them into graphs and CSV.
+void sendLog() {
+  uint32_t log = strtoul(server.arg("number").c_str(), nullptr, 10);
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/octet-stream", "");
+
+  int oldest = newestIndex + 1;
+  for (int i = 0; i < blockCount && server.client().connected(); i++) {
+    int index = (oldest + i) % blockCount;
+    if (!fullBlock.start.read(index) || fullBlock.start.log != log) continue;
+
+    esp_partition_read(logFlash, index * BLOCK_BYTES, &fullBlock, sizeof(fullBlock));
+    server.sendContent((const char *)&fullBlock, sizeof(fullBlock));
+    measure();  // sending a long log takes a few seconds
+  }
+  server.sendContent("");
+}
+
+void saveSettings() {
+  uint32_t interval = server.arg("interval").toInt();
+  if (interval < 1 || interval > 3600) {
+    server.send(400, "text/plain", "The log interval has to be from 1 to 3600 seconds.");
+    return;
+  }
+  if (!saveShunt(server.arg("shunt").toFloat())) {
+    server.send(400, "text/plain", "The shunt value has to be between 4.5 and 5.5 mOhm.");
+    return;
+  }
+  if (interval != logInterval) {
+    settings.putUInt("log_interval", interval);
+    resetTotals();
+    logInterval = interval;
+  }
+
+  server.send(200, "text/plain", "Saved.");
+}
+
+// Sends the name, signal in dBm and whether it's open for every network in range, or null during a scan.
+void sendNetworks() {
+  int count = WiFi.scanComplete();
+  if (count == WIFI_SCAN_FAILED || server.hasArg("again")) {
+    count = WiFi.scanNetworks(true);  // in the background, so the meter keeps measuring
+  }
+
+  String text = "null";
+  if (count >= 0) {
+    text = "[";
+    for (int i = 0; i < count; i++) {
+      if (i > 0) text += ",";
+      text += "[" + jsonText(WiFi.SSID(i)) + "," + String(WiFi.RSSI(i)) + ","
+              + (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "true" : "false") + "]";
+    }
+    text += "]";
+  }
+  server.send(200, "application/json", text);
+}
+
+// Saves which network to join, and joins it.
+void saveWifi() {
+  String name = server.arg("wifi_name");
+  String password = server.arg("wifi_password");
+  if (name != settings.getString("wifi_name") || password != "") {  // otherwise keep the saved password
+    settings.putString("wifi_name", name);
+    settings.putString("wifi_password", password);
+  }
+  wifiChanged = true;
+  if (name == "") server.send(200, "text/plain", "The meter is going back to its own hotspot.");
+  else server.send(200, "text/plain", "The meter is joining " + name + " now. Its new address will be on its screen.");
+}
+
+void setupPage() {
+  server.on("/", [] { server.send_P(200, "text/html", PAGE); });
+  server.on("/now", sendNow);
+  server.on("/logs", sendLogList);
+  server.on("/log", sendLog);
+  server.on("/new", HTTP_POST, [] {
+    resetTotals();
+    sendNow();
+  });
+  server.on("/settings", HTTP_POST, saveSettings);
+  server.on("/networks", sendNetworks);
+  server.on("/wifi", HTTP_POST, saveWifi);
 }
 
 // ===== Button =====
@@ -359,7 +744,8 @@ unsigned long checkButton() {
   if (!down && wasDown) {
     if (held >= ERASE_MS) eraseSettings();
     else if (held >= CALIBRATE_MS) calibrate();
-    else if (held < SHOW_HOLD_MS && held > 50) resetTotals();  // shorter is contact bounce
+    else if (held >= SHOW_HOLD_MS) wifiOn ? stopWifi() : startWifi();
+    else if (held > 50) resetTotals();  // shorter is contact bounce
   }
   wasDown = down;
   return down ? held : 0;
@@ -367,7 +753,7 @@ unsigned long checkButton() {
 
 void showHold(unsigned long held) {
   if (held < CALIBRATE_MS) {
-    showMessage("Keep holding to", "CALIBRATE", String((CALIBRATE_MS - held) / 1000 + 1));
+    showMessage("Let go now to turn", wifiOn ? "WIFI OFF" : "WIFI ON", "Calibrate in " + String((CALIBRATE_MS - held) / 1000 + 1));
   } else if (held < ERASE_MS) {
     showMessage("Let go now to", "CALIBRATE", "Erase in " + String((ERASE_MS - held) / 1000 + 1));
   } else {
@@ -378,9 +764,14 @@ void showHold(unsigned long held) {
 // ===== Main =====
 
 void setup() {
-  setCpuFrequencyMhz(80);  // plenty without WiFi, and easier on the battery
+  setCpuFrequencyMhz(80);  // the least that WiFi needs, and easier on the battery
   Serial.begin(115200);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  // An upload can leave the radio on, and its heat shifts the current reading. This turns it off.
+  WiFi.persistent(false);  // the WiFi details are saved with our own settings
+  WiFi.mode(WIFI_STA);
+  WiFi.mode(WIFI_OFF);
 
   Wire.begin(SDA_PIN, SCL_PIN);
   screen.begin(SSD1306_SWITCHCAPVCC, 0x3C);
@@ -388,6 +779,11 @@ void setup() {
 
   settings.begin("storage");
   loadCalibration();
+  logInterval = settings.getUInt("log_interval", 1);
+  openLog();
+
+  snprintf(meterName, sizeof(meterName), "meter-%02x", (uint8_t)(ESP.getEfuseMac() >> 40));
+  setupPage();
 
   while (!startSensor()) {
     showMessage("INA228 sensor", "NO ANSWER", "Trying again...");
@@ -398,9 +794,8 @@ void setup() {
 }
 
 void loop() {
-  Reading reading;
-  if (newReading(reading)) addReading(reading);
-
+  measure();
+  checkWifi();
   checkSerial();
   unsigned long held = checkButton();
 
@@ -411,6 +806,7 @@ void loop() {
 
     if (held > SHOW_HOLD_MS) showHold(held);
     else if (millis() - lastReading > 2000) showMessage("INA228 sensor", "NO READING", "");
+    else if (hotspot && WiFi.softAPgetStationNum() == 0) showHotspot();
     else showReadings();
   }
   delay(5);
