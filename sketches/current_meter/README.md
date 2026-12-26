@@ -1,10 +1,10 @@
 # Mini Current Meter: standalone firmware
 
-Written December 22, 2026, at the end of a Claude chat. Updated later that day after testing on both boards, and on December 24 for WiFi, the web page, the log and the final case. It covers the new firmware, the boards it runs on, the case, and what's left to do.
+Written December 22, 2026, at the end of a Claude chat. Updated later that day after testing on both boards, on December 24 for WiFi, the web page, the log and the final case, and on December 25 after a load test with WiFi on. It covers the new firmware, the boards it runs on, the case, and what's left to do.
 
 ## Where things stand
 
-- **Firmware:** a new standalone sketch is in `sketches/current_meter`. This doc describes it as saved on December 24. It was tested on both boards on December 22, before WiFi, the web page and the log were added. Those were tested on December 24, mostly on Board 2. Each board keeps its own shunt value on its chip. See "Accuracy check" and "WiFi, web page and log check" below.
+- **Firmware:** a new standalone sketch is in `sketches/current_meter`. This doc describes it as saved on December 24. It was tested on both boards on December 22, before WiFi, the web page and the log were added. Those were tested on December 24 and 25, mostly on Board 2. Each board keeps its own shunt value on its chip. See "Accuracy check" and "WiFi, web page and log check" below.
 - **Boards:** there are two. Neither can charge a battery, because the charger chip (U104) is off both. Replacements are ordered.
 - **Case:** the design is final. The screen, board, button, base and light tube fits were each checked on test prints. What's left is putting the final parts together.
 
@@ -97,6 +97,18 @@ Later that night, the list of networks was added, and the live graph was changed
 
 Board 1 passed a shorter check. Its network was picked from the list on a phone, its log got the right date, and no seconds were missing. WiFi shifts its reading in the same way.
 
+**Load test.** On December 25, Board 2 ran a 20 Ω load at 5 V for about 20 minutes, with WiFi off, then on the home network, then off again. These are the averages of the last 2 minutes of each part.
+
+| WiFi | Current | Voltage |
+|---|---|---|
+| Off for 7 minutes | 245.88 mA | 4.938 V |
+| On for 7 minutes | 245.84 mA | 4.939 V |
+| Off for 5 minutes | 245.73 mA | 4.939 V |
+
+WiFi made no visible difference: the current didn't come back up when it was switched off. The test leads moved the reading more, most likely through their contacts. They shifted it by up to 0.2 mA on their own, and by 0.9 mA at the last button press. The meter's own hotspot wasn't tried under load.
+
+Board 2's zero was calibrated at the start of that test, seconds after the board was switched on. Check it again once the board has warmed up, because it could be about 0.1 mA off.
+
 ## How the firmware works
 
 **Sensor.** The sketch talks to the INA228 directly, without a sensor library. A new reading arrives every 0.34 s.
@@ -169,7 +181,7 @@ USB serial is only used for the shunt value. The CPU runs at 80 MHz, the least t
 - **Open input:** calibration worked on Board 1. If Board 2 shows `NOT ZERO` with nothing connected, it may be picking up hum. Joining IN+ to GND should settle it.
 - **Battery level:** the 3.55 to 4.05 V scale for 0 to 100 % hasn't been tried with a battery. It comes from the schematic and the stock code, like the 4.35 V level for `USB`, which does work.
 - **10-second erase:** it should clear the zero calibration and keep the shunt value. That hasn't been tried on a board since the shunt value moved to the chip.
-- **WiFi, web page and log:** still to try are readings under load with WiFi on, a log that fills the memory (about 2 days), and the router going away and coming back.
+- **WiFi, web page and log:** still to try are a log that fills the memory (about 2 days), and the router going away and coming back.
 
 The simulated tests were run before WiFi, the web page and the log were added. They covered steady loads, load steps, small and negative currents, over-range, battery levels, every button action at the time, restarts and a missing sensor. An hour at 123.45 mA and 5.012 V gave 123.5 mAh and 0.619 Wh. A load step showed in about 0.5 s. An 85 µA load read 0.06 to 0.09 mA. The test code isn't in this repo.
 
